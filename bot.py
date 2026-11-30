@@ -1068,71 +1068,92 @@ async def notify_subscribers(bot, region_id, message, kind=None):
 
 
 async def try_sleep_auto_publish(application, item):
-    """
-    Ночной автопост допускается только после совпадения одного статуса
-    в трёх разных подключённых Telegram-источниках в пределах 30 минут.
-    Это не является официальным подтверждением: дисклеймер остаётся в посте.
+    """Публикует только предупреждение об опасности БПЛА
+    после совпадения двух разных источников в пределах 30 минут.
+    Это не является официальным подтверждением.
     """
     if state.get("work_mode", "awake") != "sleep":
         return False
 
+    # Автоматический режим касается только сообщения об опасности БПЛА.
+    # Угроза, внимание, отбой, МВШ и ракеты остаются в очереди модерации.
+    if item.get("kind") != "danger":
+        return False
+
     region_id = item.get("region_id", "kostroma")
-    kind = item.get("kind", "")
-    territory_key = ",".join(sorted(
-        normalize(value) for value in item.get("territories", [REGIONS[region_id]["name"]])
-    ))
-    group_key = f"{region_id}|{kind}|{territory_key}"
+    if region_id not in REGIONS:
+        return False
+
+    group_key = f"{region_id}|uav_danger"
     now = now_msk()
     confirmations = state.setdefault("sleep_confirmations", {})
     group = confirmations.setdefault(group_key, [])
 
-    # Удаляем старые подтверждения и не считаем один источник дважды.
+    # Учитываем только подтверждения за последние 30 минут.
     fresh = []
     for entry in group:
         created = parse_iso(entry.get("created_at"))
-        if created and now - created <= timedelta(minutes=30):
+        if created and timedelta(0) <= now - created <= timedelta(minutes=30):
             fresh.append(entry)
     group = fresh
 
-    if not any(entry.get("source") == item.get("source") for entry in group):
+    source_name = str(item.get("source", "")).strip()
+    if not source_name:
+        return False
+
+    # Один канал учитывается только один раз.
+    if not any(entry.get("source") == source_name for entry in group):
         group.append({
-            "source": item.get("source"),
+            "source": source_name,
             "url": item.get("url"),
             "pending_id": item.get("id"),
             "created_at": now.isoformat(timespec="seconds"),
         })
 
     confirmations[group_key] = group
-    save_state()
+
+    # Не допускаем повторной публикации того же предупреждения
+    # при появлении третьего источника в том же 30-минутном окне.
+    published_map = state.setdefault("sleep_auto_published", {})
+    previous_publication = parse_iso(published_map.get(group_key))
+    if previous_publication and timedelta(0) <= now - previous_publication <= timedelta(minutes=30):
+        pending_id = item.get("id")
+        if pending_id:
+            state["pending"].pop(pending_id, None)
+            state.setdefault("approved", {})[pending_id] = previous_publication.isoformat(timespec="seconds")
+        save_state()
+        return True
 
     unique_sources = {entry.get("source") for entry in group if entry.get("source")}
-    if len(unique_sources) < 3:
+    if len(unique_sources) < 2:
         logger.info(
-            "Ночное совпадение пока не достигло порога: %s (%s/3)",
+            "Ночное совпадение опасности БПЛА: %s (%s/2 источника)",
             group_key, len(unique_sources),
         )
-        return False
-
-    # Один автоматический пост на одну группу событий, чтобы не дублировать.
-    publication_key = hashlib.sha256(
-        f"{group_key}|{','.join(sorted(unique_sources))}|"
-        f"{group[-1].get('created_at', '')}".encode("utf-8")
-    ).hexdigest()[:20]
-    published_map = state.setdefault("sleep_auto_published", {})
-    if publication_key in published_map:
+        save_state()
         return False
 
     channel_id = REGIONS[region_id]["channel"]
     if not channel_id:
         logger.error("Не задан канал для ночной публикации: %s", region_id)
+        save_state()
         return False
 
-    # В публичный пост не переносятся территории, координаты или
-    # иные оперативные детали из сторонних публикаций.
-    message = item["message"] + (
-        "\n\nℹ️ <b>Проверка совпадения:</b> похожие сообщения обнаружены "
-        "в трёх разных подключённых источниках. Это не заменяет официальное "
-        "подтверждение МЧС, РСЧС или органов власти."
+    # Не переносим в публичный пост территории, координаты, маршруты,
+    # исходные тексты или другие оперативные подробности.
+    region_name = html.escape(REGIONS[region_id]["name"])
+    message = (
+        "<b>🛰 UAV ALERT</b>\n"
+        f"📍 <b>Регион:</b> {region_name}\n\n"
+        "<b>🔴 Опасность по БПЛА</b>\n"
+        f"Время публикации: {html.escape(now.strftime('%d.%m.%Y %H:%M МСК'))}\n\n"
+        "ℹ️ Сообщения об опасности обнаружены в двух разных сторонних источниках. "
+        "Это не является официальным подтверждением. Сверяйте информацию "
+        "с оповещениями МЧС, РСЧС и органов власти. Следуйте инструкциям "
+        "экстренных служб.\n\n"
+        "<i>UAV ALERT не является официальным источником.</i>\n\n"
+        '<b>UAV ALERT | Костромская область:</b> '
+        '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
     )
 
     try:
@@ -1140,30 +1161,42 @@ async def try_sleep_auto_publish(application, item):
             application.bot,
             channel_id,
             message,
-            is_cancel=event_is_cancel(kind),
-            kind=kind,
+            is_cancel=False,
+            kind="danger",
         )
     except TelegramError:
-        logger.exception("Не удалось автоматически опубликовать ночное событие")
+        logger.exception("Не удалось автоматически опубликовать ночную опасность БПЛА")
+        save_state()
         return False
 
-    published_map[publication_key] = now.isoformat(timespec="seconds")
-    approved_at = now.isoformat(timespec="seconds")
+    published_at = now.isoformat(timespec="seconds")
+    published_map[group_key] = published_at
+
+    # Закрываем все совпавшие записи, чтобы они не появились повторно
+    # в очереди администратора после выключения режима сна.
     for confirmation in group:
         confirmed_id = confirmation.get("pending_id")
         if confirmed_id:
             state["pending"].pop(confirmed_id, None)
-            state["approved"][confirmed_id] = approved_at
-    record_approved_event(item)
-    add_history(item, "published_sleep_3_sources", None)
+            state.setdefault("approved", {})[confirmed_id] = published_at
+
+    record_approved_event({
+        **item,
+        "kind": "danger",
+        "label": "Опасность по БПЛА",
+        "source": "Два разных сторонних источника",
+        "url": "",
+        "published_at": published_at,
+    })
+    add_history(item, "published_sleep_2_sources", None)
     save_state()
 
     failed = await notify_subscribers(
-        application.bot, region_id, message, kind
+        application.bot, region_id, message, "danger"
     )
     logger.info(
-        "Ночная публикация выполнена: region=%s kind=%s sources=%s subscriber_failures=%s",
-        region_id, kind, len(unique_sources), len(failed),
+        "Ночная автопубликация опасности БПЛА выполнена: region=%s sources=%s subscriber_failures=%s",
+        region_id, len(unique_sources), len(failed),
     )
     return True
 
@@ -1946,12 +1979,11 @@ async def set_work_mode(context, mode, reply_target=None):
     if mode == "sleep":
         message = (
             "🌙 <b>Режим сна включён.</b>\n\n"
-            "Мониторинг продолжается. Бот сопоставляет сообщения о каждом "
-            "типе события из трёх разных подключённых источников. При совпадении "
-            "в пределах 30 минут он может опубликовать общий статус в канал. "
-            "Это не официальное подтверждение, поэтому в посте остаётся предупреждение. "
-            "Территории и оперативные подробности автоматически не публикуются. "
-            "Остальные события сохраняются до твоего возвращения."
+            "Мониторинг продолжается. Если два разных подключённых источника "
+            "сообщат об опасности БПЛА в Костромской области в пределах 30 минут, "
+            "бот автоматически опубликует краткое предупреждение в канал. "
+            "Это не официальное подтверждение. Территории и оперативные подробности "
+            "не публикуются. Остальные события сохраняются до твоего возвращения."
         )
         if reply_target:
             await reply_target.reply_text(message, parse_mode=ParseMode.HTML,
