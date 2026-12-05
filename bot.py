@@ -839,6 +839,19 @@ def event_image_path(kind):
     return fallback if os.path.isfile(fallback) else None
 
 
+def format_territory_list(territories):
+    """Готовит территории в едином виде для публичного оповещения."""
+    city_names = {"Кострома", "Волгореченск", "Шарья"}
+    formatted = []
+    for territory in territories or []:
+        value = str(territory).strip()
+        if value in city_names:
+            value = f"г. {value}"
+        if value and value not in formatted:
+            formatted.append(value)
+    return ", ".join(formatted) if formatted else REGIONS["kostroma"]["name"]
+
+
 def event_message(
     region_id,
     kind,
@@ -849,25 +862,24 @@ def event_message(
     published_at=None,
     territories=None,
 ):
+    """Единый публичный шаблон; имя источника и время источника не выводятся."""
     region = REGIONS[region_id]
     title, category = event_title(kind)
-    territory_text = ", ".join(territories or [region["name"]])
-    stamp = html.escape(format_event_time(published_at))
+    territory_text = format_territory_list(
+        territories or [region["name"]]
+    )
     return (
-        "<b>🛰 UAV ALERT</b>\n"
-        f"📍 <b>Регион:</b> {html.escape(region['name'])}\n"
-        f"🏙 <b>Территория:</b> {html.escape(territory_text)}\n\n"
+        "🛰 <b>UAV ALERT</b>\n"
+        f"📍 Регион: {html.escape(region['name'])}\n\n"
         f"<b>{title}</b>\n"
-        f"Категория: {html.escape(category)}\n"
-        f"Время исходного сообщения: {stamp}\n\n"
-        "⚠️ Сообщение получено из стороннего источника и "
-        "не является самостоятельным подтверждением угрозы. "
-        "Сверяйте информацию с официальными оповещениями "
-        "МЧС, РСЧС и органов власти. Следуйте инструкциям "
-        "экстренных служб.\n\n"
-        "<i>UAV ALERT не является официальным источником.</i>\n\n"
+        f"Категория: {html.escape(category)}\n\n"
+        f"Территории: {html.escape(territory_text)}\n\n"
+        "⚠️ Сообщение получено из стороннего источника и не является "
+        "самостоятельным подтверждением угрозы. Сверяйте информацию "
+        "с официальными оповещениями МЧС, РСЧС и органов власти. "
+        "Следуйте инструкциям экстренных служб.\n\n"
         '<b>UAV ALERT | Костромская область:</b> '
-        '<a href="https://t.me/RADAR_kostroma">https://t.me/RADAR_kostroma</a>'
+        '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
     )
 
 
@@ -1106,21 +1118,16 @@ async def try_sleep_auto_publish(application, item):
         save_state()
         return False
 
-    # Не переносим в публичный пост территории, координаты, маршруты,
-    # исходные тексты или другие оперативные подробности.
-    region_name = html.escape(REGIONS[region_id]["name"])
-    message = (
-        "<b>🛰 UAV ALERT</b>\n"
-        f"📍 <b>Регион:</b> {region_name}\n\n"
-        "<b>🔴 Опасность по БПЛА</b>\n"
-        f"Время публикации: {html.escape(now.strftime('%d.%m.%Y %H:%M МСК'))}\n\n"
-        "ℹ️ Сообщения об опасности обнаружены в двух разных сторонних источниках. "
-        "Это не является официальным подтверждением. Сверяйте информацию "
-        "с оповещениями МЧС, РСЧС и органов власти. Следуйте инструкциям "
-        "экстренных служб.\n\n"
-        "<i>UAV ALERT не является официальным источником.</i>\n\n"
-        '<b>UAV ALERT | Костромская область:</b> '
-        '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
+    # Ночная автопубликация использует тот же публичный шаблон,
+    # что и обычная публикация после модерации.
+    message = event_message(
+        region_id=region_id,
+        kind="danger",
+        label="Опасность по БПЛА",
+        source="",
+        url="",
+        source_text="",
+        territories=item.get("territories") or [REGIONS[region_id]["name"]],
     )
 
     try:
@@ -1388,11 +1395,12 @@ async def send_backfill_notice(
         f"Категория: {html.escape(category)}\n"
         "Время исходного сообщения: "
         f"{html.escape(format_event_time(post.get('published_at')))}\n\n"
-        f"Источник: {html.escape(name)}\n\n"
-        "⚠️ Информация получена из стороннего источника. "
+        "⚠️ Информация взята из стороннего источника. "
         "Сверяйте её с официальными оповещениями.\n\n"
         "<i>Историческая информация. Не является "
-        "подтверждением текущего статуса.</i>"
+        "подтверждением текущего статуса.</i>\n\n"
+        '<b>UAV ALERT | Костромская область:</b> '
+        '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
     )
 
     # Save the historical item as a separate, manually publishable draft.
@@ -1546,14 +1554,15 @@ async def monitor_news_source(application, region_id, name, url):
         message = (
             "📰 <b>Региональная новость — на проверку</b>\n"
             f"Регион: {html.escape(REGIONS[region_id]['name'])}\n"
-            f"Источник: {html.escape(name)}\n"
             f"Время публикации: {html.escape(published)}\n\n"
             f"{html.escape(post['text'][:2500])}\n\n"
             "Информация взята из стороннего источника. "
             "Это не официальное оповещение. "
-            "Автоматической публикации нет.\n"
+            "Автоматической публикации нет.\n\n"
             f'<a href="{html.escape(post["url"], quote=True)}">'
-            "Открыть исходную публикацию</a>"
+            "Открыть исходную публикацию</a>\n\n"
+            '<b>UAV ALERT | Костромская область:</b> '
+            '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
         )
 
         try:
