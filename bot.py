@@ -1047,28 +1047,25 @@ async def notify_subscribers(bot, region_id, message, kind=None):
 
 
 async def try_sleep_auto_publish(application, item):
-    """Публикует только предупреждение об опасности БПЛА
-    после совпадения двух разных источников в пределах 30 минут.
-    Это не является официальным подтверждением.
+    """Автопубликация события в режиме сна после совпадения
+    двух разных источников по одному региону и типу события за 30 минут.
+    Автопост не является официальным подтверждением.
     """
     if state.get("work_mode", "awake") != "sleep":
         return False
 
-    # Автоматический режим касается только сообщения об опасности БПЛА.
-    # Угроза, внимание, отбой, МВШ и ракеты остаются в очереди модерации.
-    if item.get("kind") != "danger":
-        return False
-
     region_id = item.get("region_id", "kostroma")
-    if region_id not in REGIONS:
+    kind = str(item.get("kind", "")).strip()
+    if region_id not in REGIONS or not kind:
         return False
 
-    group_key = f"{region_id}|uav_danger"
+    # Каждая категория события подтверждается отдельно:
+    # опасность/угроза/внимание/отбой БПЛА, МВШ и ракетная опасность.
+    group_key = f"{region_id}|{kind}"
     now = now_msk()
     confirmations = state.setdefault("sleep_confirmations", {})
     group = confirmations.setdefault(group_key, [])
 
-    # Учитываем только подтверждения за последние 30 минут.
     fresh = []
     for entry in group:
         created = parse_iso(entry.get("created_at"))
@@ -1080,7 +1077,6 @@ async def try_sleep_auto_publish(application, item):
     if not source_name:
         return False
 
-    # Один канал учитывается только один раз.
     if not any(entry.get("source") == source_name for entry in group):
         group.append({
             "source": source_name,
@@ -1088,11 +1084,8 @@ async def try_sleep_auto_publish(application, item):
             "pending_id": item.get("id"),
             "created_at": now.isoformat(timespec="seconds"),
         })
-
     confirmations[group_key] = group
 
-    # Не допускаем повторной публикации того же предупреждения
-    # при появлении третьего источника в том же 30-минутном окне.
     published_map = state.setdefault("sleep_auto_published", {})
     previous_publication = parse_iso(published_map.get(group_key))
     if previous_publication and timedelta(0) <= now - previous_publication <= timedelta(minutes=30):
@@ -1106,7 +1099,7 @@ async def try_sleep_auto_publish(application, item):
     unique_sources = {entry.get("source") for entry in group if entry.get("source")}
     if len(unique_sources) < 2:
         logger.info(
-            "Ночное совпадение опасности БПЛА: %s (%s/2 источника)",
+            "Ночное совпадение события: %s (%s/2 источника)",
             group_key, len(unique_sources),
         )
         save_state()
@@ -1118,36 +1111,33 @@ async def try_sleep_auto_publish(application, item):
         save_state()
         return False
 
-    # Ночная автопубликация использует тот же публичный шаблон,
-    # что и обычная публикация после модерации.
     message = event_message(
         region_id=region_id,
-        kind="danger",
-        label="Опасность по БПЛА",
+        kind=kind,
+        label=item.get("label", "Информация"),
         source="",
         url="",
         source_text="",
         territories=item.get("territories") or [REGIONS[region_id]["name"]],
     )
 
+    is_cancel = event_is_cancel(kind)
     try:
         await send_text_or_photo(
             application.bot,
             channel_id,
             message,
-            is_cancel=False,
-            kind="danger",
+            is_cancel=is_cancel,
+            kind=kind,
         )
     except TelegramError:
-        logger.exception("Не удалось автоматически опубликовать ночную опасность БПЛА")
+        logger.exception("Не удалось автоматически опубликовать ночное событие")
         save_state()
         return False
 
     published_at = now.isoformat(timespec="seconds")
     published_map[group_key] = published_at
 
-    # Закрываем все совпавшие записи, чтобы они не появились повторно
-    # в очереди администратора после выключения режима сна.
     for confirmation in group:
         confirmed_id = confirmation.get("pending_id")
         if confirmed_id:
@@ -1156,8 +1146,8 @@ async def try_sleep_auto_publish(application, item):
 
     record_approved_event({
         **item,
-        "kind": "danger",
-        "label": "Опасность по БПЛА",
+        "kind": kind,
+        "label": item.get("label", "Информация"),
         "source": "Два разных сторонних источника",
         "url": "",
         "published_at": published_at,
@@ -1166,11 +1156,11 @@ async def try_sleep_auto_publish(application, item):
     save_state()
 
     failed = await notify_subscribers(
-        application.bot, region_id, message, "danger"
+        application.bot, region_id, message, kind
     )
     logger.info(
-        "Ночная автопубликация опасности БПЛА выполнена: region=%s sources=%s subscriber_failures=%s",
-        region_id, len(unique_sources), len(failed),
+        "Ночная автопубликация выполнена: region=%s kind=%s sources=%s subscriber_failures=%s",
+        region_id, kind, len(unique_sources), len(failed),
     )
     return True
 
@@ -1221,7 +1211,7 @@ async def send_event(
     save_state()
 
     # В режиме сна событие сохраняется и участвует в проверке совпадения
-    # по трём разным источникам. До достижения порога канал не получает пост.
+    # двух разных источников. До достижения порога канал не получает пост.
     item["admin_notified"] = False
     save_state()
 
