@@ -862,22 +862,22 @@ def event_message(
     published_at=None,
     territories=None,
 ):
-    """Единый публичный шаблон; имя источника и время источника не выводятся."""
+    """Единый шаблон событий с датой и временем получения по МСК."""
     region = REGIONS[region_id]
     title, category = event_title(kind)
     territory_text = format_territory_list(
         territories or [region["name"]]
     )
+    received_at = now_msk().strftime("%d.%m.%Y, %H:%M (МСК)")
     return (
-        "🛰 <b>UAV ALERT</b>\n"
-        f"📍 Регион: {html.escape(region['name'])}\n\n"
+        "🛰 <b>UAV ALERT</b>\n\n"
         f"<b>{title}</b>\n"
         f"Категория: {html.escape(category)}\n\n"
+        f"📍 Регион: {html.escape(region['name'])}\n"
         f"Территории: {html.escape(territory_text)}\n\n"
-        "⚠️ Сообщение получено из стороннего источника и не является "
-        "самостоятельным подтверждением угрозы. Сверяйте информацию "
-        "с официальными оповещениями МЧС, РСЧС и органов власти. "
-        "Следуйте инструкциям экстренных служб.\n\n"
+        f"🕒 {received_at}\n\n"
+        "⚠️ Информация получена из стороннего источника. "
+        "Сверяйте её с официальными оповещениями МЧС и РСЧС.\n\n"
         '<b>UAV ALERT | Костромская область:</b> '
         '<a href="https://t.me/RADAR_Kostroma">https://t.me/RADAR_Kostroma</a>'
     )
